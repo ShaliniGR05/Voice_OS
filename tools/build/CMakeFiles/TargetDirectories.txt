@@ -1,0 +1,3 @@
+D:/Voice_OS/tools/build/CMakeFiles/wisper_stream.dir
+D:/Voice_OS/tools/build/CMakeFiles/ALL_BUILD.dir
+D:/Voice_OS/tools/build/CMakeFiles/ZERO_CHECK.dir

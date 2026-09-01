@@ -688,12 +688,12 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
 
     def _clean_code_output(self, response_text: str) -> str:
         response_text = response_text.strip()
-        if response_text.startswith("```"):
-            lines = response_text.splitlines()
-            if len(lines) > 2:
-                if lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines[-1].startswith("```"):
-                    lines = lines[:-1]
-                response_text = "\n".join(lines)
+        import re
+        
+        # Extract content from the first markdown code block if present
+        match = re.search(r"```[a-zA-Z]*\n(.*?)```", response_text, re.DOTALL)
+        if match:
+            return match.group(1).strip()
+            
+        # Fallback: if it just returned code without backticks, return it
         return response_text

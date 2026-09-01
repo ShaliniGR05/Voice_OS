@@ -10,16 +10,22 @@ class LocalLLM:
     # Supported intents list for validation
     SUPPORTED_INTENTS = {
         "open_application", "close_application", "open_folder", "create_folder",
-        "delete_file", "rename_file", "copy_file", "move_file", "search_file",
+        "open_file", "delete_file", "rename_file", "copy_file", "move_file", "search_file",
         "shutdown", "restart", "sleep", "lock_screen", "open_website", "search_web",
         "keyboard_type", "keyboard_press", "mouse_click", "mouse_double_click", "mouse_move", "mouse_scroll",
-        "navigate_back", "list_files", "agentic_mode", "unknown"
+        "navigate_back", "list_files", "agentic_mode", "need_context", "unknown"
     }
 
-    # Ollama structured JSON schema
     JSON_SCHEMA = {
         "type": "object",
         "properties": {
+            "requires_context": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": ["active_window", "current_directory"]
+                }
+            },
             "intent": {
                 "type": "string",
                 "enum": list(SUPPORTED_INTENTS)
@@ -51,7 +57,7 @@ class LocalLLM:
                 }
             }
         },
-        "required": ["intent", "arguments"]
+        "required": ["intent", "arguments", "requires_context"]
     }
 
     SYSTEM_PROMPT = """
@@ -60,12 +66,16 @@ Your ONLY job is to convert the user's spoken command into structured JSON match
 Only output JSON. No markdown, no explanations, no chat.
 
 RULES:
-1. Classify the user command into one of the supported intents.
-2. Active Window Context:
-   - Always analyze the 'Active Window' context.
-   - If the user says "open new tab" or "new tab" / "close tab" / "close this tab":
-     - If the Active Window contains browser keywords (e.g. "Chrome", "Edge", "Firefox", "New Tab"), map to 'keyboard_press' with keys ['ctrl', 't'] or ['ctrl', 'w'].
-     - If the Active Window does NOT contain browser keywords, map to 'unknown' (since we cannot open browser tabs when browser is not active).
+1. If the user's command is context-dependent (e.g. "close this tab", "click the button", "what folder am I in?"), you MUST output intent="need_context" and list the required context in 'requires_context'. Do NOT guess.
+   - Use "active_window" if the command depends on the screen or active application.
+   - Use "current_directory" if the command depends on the current file path.
+2. If the command is self-contained (e.g. "open D drive", "open chrome"), output the correct intent and leave 'requires_context' empty [].
+3. Classify the user command into one of the supported intents.
+4. Active Window Context:
+   - If you requested "active_window" context and it's provided:
+     - If the user says "open new tab" or "new tab" / "close tab" / "close this tab":
+       - If the Active Window contains browser keywords (e.g. "Chrome", "Edge", "Firefox", "New Tab"), map to 'keyboard_press' with keys ['ctrl', 't'] or ['ctrl', 'w'].
+       - If the Active Window does NOT contain browser keywords, map to 'unknown' (since we cannot open browser tabs when browser is not active).
 3. Web Searches:
    - Commands starting with "search" (e.g. "search Hon", "search actor", "search the web for X") MUST map to 'search_web' with the query parameter set (e.g. "Hon", "actor").
 4. Websites vs Applications:
@@ -82,70 +92,82 @@ RULES:
 11. Resolve ambiguous references (e.g., "it", "this", "that") using the provided history or context.
 
 SUPPORTED INTENTS:
-open_application, close_application, open_folder, create_folder, list_files, delete_file, rename_file, copy_file, move_file, search_file, shutdown, restart, sleep, lock_screen, open_website, search_web, keyboard_type, keyboard_press, mouse_click, mouse_double_click, mouse_move, mouse_scroll, navigate_back, agentic_mode, unknown
+open_application, close_application, open_folder, create_folder, list_files, open_file, delete_file, rename_file, copy_file, move_file, search_file, shutdown, restart, sleep, lock_screen, open_website, search_web, keyboard_type, keyboard_press, mouse_click, mouse_double_click, mouse_move, mouse_scroll, navigate_back, agentic_mode, need_context, unknown
 
 EXAMPLES:
-User: "open Chrome"
-Output: {"intent": "open_application", "arguments": {"application": "chrome", "profile": null}}
+Command: "open Chrome"
+Output: {"requires_context": [], "intent": "open_application", "arguments": {"application": "chrome", "profile": null}}
 
-User: "open documents folder"
-Output: {"intent": "open_folder", "arguments": {"folder_name": "documents", "location": null}}
+Command: "open documents folder"
+Output: {"requires_context": [], "intent": "open_folder", "arguments": {"folder_name": "documents", "location": null}}
 
-User: "create folder called Notes on Desktop"
-Output: {"intent": "create_folder", "arguments": {"folder_name": "Notes", "location": "Desktop"}}
+Command: "open D drive"
+Output: {"requires_context": [], "intent": "open_folder", "arguments": {"folder_name": null, "location": "D:\\"}}
 
-User: "copy this"
-Output: {"intent": "keyboard_press", "arguments": {"keys": ["ctrl", "c"]}}
+Command: "create folder called Notes on Desktop"
+Output: {"requires_context": [], "intent": "create_folder", "arguments": {"folder_name": "Notes", "location": "Desktop"}}
 
-User: "paste"
-Output: {"intent": "keyboard_press", "arguments": {"keys": ["ctrl", "v"]}}
+Command: "open the sample file in notepad"
+Output: {"requires_context": [], "intent": "open_file", "arguments": {"file_name": "sample", "application": "notepad"}}
 
-User: "press enter"
-Output: {"intent": "keyboard_press", "arguments": {"keys": ["enter"]}}
+Command: "open sample.pdf"
+Output: {"requires_context": [], "intent": "open_file", "arguments": {"file_name": "sample.pdf", "application": null}}
 
-User: "press control alt delete"
-Output: {"intent": "keyboard_press", "arguments": {"keys": ["ctrl", "alt", "del"]}}
+Command: "copy this"
+Output: {"requires_context": [], "intent": "keyboard_press", "arguments": {"keys": ["ctrl", "c"]}}
 
-User: "type hello world"
-Output: {"intent": "keyboard_type", "arguments": {"text": "hello world"}}
+Command: "paste"
+Output: {"requires_context": [], "intent": "keyboard_press", "arguments": {"keys": ["ctrl", "v"]}}
 
-User: "click"
-Output: {"intent": "mouse_click", "arguments": {"button": "left", "x": null, "y": null}}
+Command: "press enter"
+Output: {"requires_context": [], "intent": "keyboard_press", "arguments": {"keys": ["enter"]}}
 
-User: "double click"
-Output: {"intent": "mouse_double_click", "arguments": {"button": "left", "x": null, "y": null}}
+Command: "press control alt delete"
+Output: {"requires_context": [], "intent": "keyboard_press", "arguments": {"keys": ["ctrl", "alt", "del"]}}
 
-User: "move mouse up by 150 pixels"
-Output: {"intent": "mouse_move", "arguments": {"direction": "up", "distance": 150, "x": null, "y": null}}
+Command: "type hello world"
+Output: {"requires_context": [], "intent": "keyboard_type", "arguments": {"text": "hello world"}}
 
-User: "scroll down"
-Output: {"intent": "mouse_scroll", "arguments": {"direction": "down", "amount": null}}
+Command: "click"
+Output: {"requires_context": [], "intent": "mouse_click", "arguments": {"button": "left", "x": null, "y": null}}
 
-User: "open YouTube"
-Output: {"intent": "open_website", "arguments": {"url": "youtube.com"}}
+Command: "double click"
+Output: {"requires_context": [], "intent": "mouse_double_click", "arguments": {"button": "left", "x": null, "y": null}}
 
-User: "search Hon"
-Output: {"intent": "search_web", "arguments": {"query": "Hon"}}
+Command: "move mouse up by 150 pixels"
+Output: {"requires_context": [], "intent": "mouse_move", "arguments": {"direction": "up", "distance": 150, "x": null, "y": null}}
 
-User: "search actor"
-Output: {"intent": "search_web", "arguments": {"query": "actor"}}
+Command: "scroll down"
+Output: {"requires_context": [], "intent": "mouse_scroll", "arguments": {"direction": "down", "amount": null}}
 
-User: "change to agentic mode"
-Output: {"intent": "agentic_mode", "arguments": {}}
+Command: "open YouTube"
+Output: {"requires_context": [], "intent": "open_website", "arguments": {"url": "youtube.com"}}
+
+Command: "search Hon"
+Output: {"requires_context": [], "intent": "search_web", "arguments": {"query": "Hon"}}
+
+Command: "search actor"
+Output: {"requires_context": [], "intent": "search_web", "arguments": {"query": "actor"}}
+
+Command: "change to agentic mode"
+Output: {"requires_context": [], "intent": "agentic_mode", "arguments": {}}
+
+Command: "close this tab"
+Output: {"requires_context": ["active_window"], "intent": "need_context", "arguments": {}}
 
 Active Window: New Tab - Google Chrome
-Command: open new tab
-Output: {"intent": "keyboard_press", "arguments": {"keys": ["ctrl", "t"]}}
+Command: "close this tab"
+Output: {"requires_context": [], "intent": "keyboard_press", "arguments": {"keys": ["ctrl", "w"]}}
 
 Active Window: C:\\Windows\\System32\\cmd.exe
-Command: open new tab
-Output: {"intent": "unknown", "arguments": {}}
+Command: "open new tab"
+Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
 
-User: "hello"
-Output: {"intent": "unknown", "arguments": {}}
+Command: "hello"
+Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
 
-User: "tell me a joke"
-Output: {"intent": "unknown", "arguments": {}}
+Command: "tell me a joke"
+Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
 """
 
     def __init__(self, mode: Optional[str] = None) -> None:
@@ -187,6 +209,25 @@ Output: {"intent": "unknown", "arguments": {}}
             pass
         return ""
 
+    def classify_intent(self, text: str, history: Optional[list] = None) -> Dict[str, Any]:
+        """Stage 1: Classify intent and determine if context is needed."""
+        if self.mode == "mock":
+            res = self._process_mock(text, active_window_title=None, current_dir=None, history=history)
+            if res.get("intent") in ("need_context", "unknown") or "tab" in text.lower():
+                res["requires_context"] = ["active_window"]
+            return res
+        else:
+            return self._process_ollama(text, active_window_title=None, current_dir=None, history=history)
+
+    def resolve_intent(self, text: str, context_data: Dict[str, Any], history: Optional[list] = None) -> Dict[str, Any]:
+        """Stage 2: Resolve intent using fetched context."""
+        active_window_title = context_data.get("active_window")
+        current_dir = context_data.get("current_directory")
+        if self.mode == "mock":
+            return self._process_mock(text, active_window_title, current_dir, history)
+        else:
+            return self._process_ollama(text, active_window_title, current_dir, history)
+
     def process(
         self,
         text: str,
@@ -194,17 +235,7 @@ Output: {"intent": "unknown", "arguments": {}}
         current_dir: Optional[str] = None,
         history: Optional[list] = None
     ) -> Dict[str, Any]:
-        """Processes user input text and extracts structured intent.
-
-        Args:
-            text: Spoken command or natural language text.
-            active_window_title: Optional active window title context.
-            current_dir: Optional currently navigated directory path.
-            history: Optional conversation history list.
-
-        Returns:
-            A dictionary containing the parsed intent and its parameters.
-        """
+        """Legacy method for backward compatibility."""
         if active_window_title is None:
             active_window_title = self._get_active_window_title()
 
@@ -224,23 +255,29 @@ Output: {"intent": "unknown", "arguments": {}}
         clean_text = text.strip().lower()
         active_lower = (active_window_title or "").lower()
 
+        # Helper to ensure requires_context is present
+        def make_res(data: Dict[str, Any]) -> Dict[str, Any]:
+            if "requires_context" not in data:
+                data["requires_context"] = []
+            return data
+
         # Pronoun resolution check for mock tests
         if clean_text in ("open it", "open that", "open this"):
             if history:
                 for item in reversed(history):
                     cmd_intent = item.get("intent", {})
                     if cmd_intent.get("intent") == "create_folder" and cmd_intent.get("folder_name"):
-                        return {
+                        return make_res({
                             "intent": "open_folder",
                             "folder_name": cmd_intent.get("folder_name"),
                             "location": cmd_intent.get("location")
-                        }
+                        })
                     elif cmd_intent.get("intent") == "open_application" and cmd_intent.get("application"):
-                        return {
+                        return make_res({
                             "intent": "open_application",
                             "application": cmd_intent.get("application"),
                             "profile": cmd_intent.get("profile")
-                        }
+                        })
 
         if "open chrome" in clean_text or "open application chrome" in clean_text:
             profile = None
@@ -248,41 +285,41 @@ Output: {"intent": "unknown", "arguments": {}}
                 parts = clean_text.split("profile")
                 if len(parts) > 1:
                     profile = parts[1].strip().strip(".,?!")
-            return {"intent": "open_application", "application": "chrome", "profile": profile}
+            return make_res({"intent": "open_application", "application": "chrome", "profile": profile})
 
         if "sarenkrum" in clean_text or "proveil" in clean_text or "prevail" in clean_text:
             if "saran" in active_lower:
-                return {"intent": "open_application", "application": "chrome", "profile": "SARAN"}
+                return make_res({"intent": "open_application", "application": "chrome", "profile": "SARAN"})
             elif "saren" in active_lower:
-                return {"intent": "open_application", "application": "chrome", "profile": "saren"}
-            return {"intent": "open_application", "application": "chrome", "profile": "SARAN"}
+                return make_res({"intent": "open_application", "application": "chrome", "profile": "saren"})
+            return make_res({"intent": "open_application", "application": "chrome", "profile": "SARAN"})
 
         if "saren chrome" in clean_text:
-            return {"intent": "open_application", "application": "chrome", "profile": "saren"}
+            return make_res({"intent": "open_application", "application": "chrome", "profile": "saren"})
 
         if "sa-ran chrome" in clean_text:
-            return {"intent": "open_application", "application": "chrome", "profile": "sa-ran"}
+            return make_res({"intent": "open_application", "application": "chrome", "profile": "sa-ran"})
 
         if "new tab" in clean_text or "open new tab" in clean_text:
             if any(x in active_lower for x in ("chrome", "edge", "firefox", "new tab")):
-                return {"intent": "keyboard_press", "keys": ["ctrl", "t"]}
+                return make_res({"intent": "keyboard_press", "keys": ["ctrl", "t"]})
             else:
-                return {"intent": "unknown"}
+                return make_res({"intent": "unknown"})
 
         if "agentic mode" in clean_text:
-            return {"intent": "agentic_mode"}
+            return make_res({"intent": "agentic_mode"})
 
         if "open youtube" in clean_text:
-            return {"intent": "open_website", "url": "youtube.com"}
+            return make_res({"intent": "open_website", "url": "youtube.com"})
         if "open gmail" in clean_text:
-            return {"intent": "open_website", "url": "gmail.com"}
+            return make_res({"intent": "open_website", "url": "gmail.com"})
         if "open google" in clean_text:
-            return {"intent": "open_website", "url": "google.com"}
+            return make_res({"intent": "open_website", "url": "google.com"})
         if "open github" in clean_text:
-            return {"intent": "open_website", "url": "github.com"}
+            return make_res({"intent": "open_website", "url": "github.com"})
 
         if clean_text.startswith("search "):
-            return {"intent": "search_web", "query": text.strip()[7:]}
+            return make_res({"intent": "search_web", "query": text.strip()[7:]})
 
         if "create a folder called" in clean_text or "create folder" in clean_text:
             # Simple keyword match parsing
@@ -290,40 +327,40 @@ Output: {"intent": "unknown", "arguments": {}}
             if "gate notes" in clean_text:
                 folder_name = "Gate Notes"
             location = "Desktop" if "desktop" in clean_text else "Current"
-            return {
+            return make_res({
                 "intent": "create_folder",
                 "folder_name": folder_name,
                 "location": location
-            }
+            })
 
         if "open folder" in clean_text:
             folder_name = "Documents"
             if "notes" in clean_text:
                 folder_name = "Notes"
             location = "Desktop" if "desktop" in clean_text else "Current"
-            return {
+            return make_res({
                 "intent": "open_folder",
                 "folder_name": folder_name,
                 "location": location
-            }
+            })
 
         if "delete" in clean_text:
             file_name = "report.pdf"
             if "notes.txt" in clean_text:
                 file_name = "notes.txt"
-            return {
+            return make_res({
                 "intent": "delete_file",
                 "file_name": file_name
-            }
+            })
 
         if "lock the screen" in clean_text or "lock screen" in clean_text:
-            return {"intent": "lock_screen"}
+            return make_res({"intent": "lock_screen"})
 
         if "type hello" in clean_text or "keyboard type" in clean_text:
-            return {"intent": "keyboard_type", "text": "hello world"}
+            return make_res({"intent": "keyboard_type", "text": "hello world"})
 
         if "press enter" in clean_text or "press key" in clean_text:
-            return {"intent": "keyboard_press", "keys": "enter"}
+            return make_res({"intent": "keyboard_press", "keys": "enter"})
 
         if "click" in clean_text:
             button = "left"
@@ -333,32 +370,32 @@ Output: {"intent": "unknown", "arguments": {}}
                 button = "double"
             
             if button == "double":
-                return {"intent": "mouse_double_click", "button": "left", "x": None, "y": None}
-            return {"intent": "mouse_click", "button": button, "x": None, "y": None}
+                return make_res({"intent": "mouse_double_click", "button": "left", "x": None, "y": None})
+            return make_res({"intent": "mouse_click", "button": button, "x": None, "y": None})
 
         if "move mouse up" in clean_text or "mouse move" in clean_text:
-            return {"intent": "mouse_move", "direction": "up", "distance": 100, "x": None, "y": None}
+            return make_res({"intent": "mouse_move", "direction": "up", "distance": 100, "x": None, "y": None})
 
         if "scroll down" in clean_text or "mouse scroll" in clean_text:
-            return {"intent": "mouse_scroll", "direction": "down", "amount": 3}
+            return make_res({"intent": "mouse_scroll", "direction": "down", "amount": 3})
 
         if "go back" in clean_text or "come back" in clean_text or "navigate back" in clean_text:
-            return {"intent": "navigate_back"}
+            return make_res({"intent": "navigate_back"})
 
         if "list files" in clean_text or "show files" in clean_text or "access all files" in clean_text:
-            return {"intent": "list_files"}
+            return make_res({"intent": "list_files"})
 
         # Keyboard shortcuts mapping
         if clean_text in ("select all", "select everything"):
-            return {"intent": "keyboard_press", "keys": "ctrl+a"}
+            return make_res({"intent": "keyboard_press", "keys": "ctrl+a"})
         if clean_text in ("copy", "copy this", "copy files", "copy file"):
-            return {"intent": "keyboard_press", "keys": "ctrl+c"}
+            return make_res({"intent": "keyboard_press", "keys": "ctrl+c"})
         if clean_text in ("paste", "paste this", "paste files", "paste file"):
-            return {"intent": "keyboard_press", "keys": "ctrl+v"}
+            return make_res({"intent": "keyboard_press", "keys": "ctrl+v"})
         if clean_text in ("cut", "cut this", "cut files", "cut file"):
-            return {"intent": "keyboard_press", "keys": "ctrl+x"}
+            return make_res({"intent": "keyboard_press", "keys": "ctrl+x"})
 
-        return {"intent": "unknown"}
+        return make_res({"intent": "unknown"})
 
     def _rule_based_match(
         self,
@@ -468,36 +505,24 @@ Output: {"intent": "unknown", "arguments": {}}
             return {"intent": "list_files"}
 
         # --- Open application / folder / file ---
-        open_match = re.search(r"\bopen\s+(.*)\b", clean)
+        open_match = re.search(r"\b(?:open|go\s+to|navigate\s+to)\s+(.*)\b", clean)
         if open_match and "tab" not in clean and not any(w in clean for w in website_map.keys()):
             target = open_match.group(1).strip()
             
+            # Fast-path for common system folders
             if "folder" in target or target in ("documents", "downloads", "pictures", "desktop"):
                 folder_name = target.replace("folder", "").strip()
                 if folder_name:
                     return {"intent": "open_folder", "folder_name": folder_name}
                 return {"intent": "open_folder"}
                 
-            if "file" in target and target != "file explorer":
-                target = re.sub(r"^the\s+", "", target)
-                app_name = None
-                file_name = target
-                
-                in_match = re.search(r"(.*)\s+in\s+(\w+)$", target)
-                if in_match:
-                    file_name = in_match.group(1).replace("file", "").strip()
-                    app_name = in_match.group(2).strip()
-                else:
-                    parts = target.split("file")
-                    if len(parts) >= 2:
-                        file_name = parts[0].strip()
-                        potential_app = parts[1].strip()
-                        if potential_app:
-                            app_name = potential_app
-                            
-                return {"intent": "open_file", "file_name": file_name, "application": app_name}
-                
-            if target:
+            # Fast-path for common exact applications
+            known_apps = {
+                "chrome", "google chrome", "notepad", "calculator", "calc", 
+                "edge", "microsoft edge", "explorer", "file explorer", 
+                "settings", "cmd", "command prompt", "terminal", "powershell"
+            }
+            if target in known_apps:
                 return {"intent": "open_application", "application": target}
                 
         # Catch bare "[Name] folder" commands that omit the word "open"
@@ -547,7 +572,7 @@ Output: {"intent": "unknown", "arguments": {}}
                 intent_info = item.get("intent")
                 context_str += f"- User said: '{cmd}' -> Resolved Intent: {json.dumps(intent_info)}\n"
 
-        prompt_text = f"{context_str}Command: {text}\n"
+        prompt_text = f'{context_str}Command: "{text}"\n'
 
         payload = {
             "model": config.OLLAMA_MODEL,
@@ -583,7 +608,7 @@ Output: {"intent": "unknown", "arguments": {}}
                 intent = "unknown"
 
             # Flatten arguments dictionary for executor compatibility
-            flat_data = {"intent": intent}
+            flat_data = {"intent": intent, "requires_context": parsed_data.get("requires_context", [])}
             args = parsed_data.get("arguments") or {}
             if isinstance(args, dict):
                 for k, v in args.items():
@@ -593,29 +618,47 @@ Output: {"intent": "unknown", "arguments": {}}
 
         except requests.RequestException as e:
             print(f"Ollama connection error: {e}")
-            return {"intent": "unknown"}
+            return {"intent": "unknown", "requires_context": []}
         except (json.JSONDecodeError, KeyError) as e:
             print(f"Error parsing Ollama response: {e}")
-            return {"intent": "unknown"}
+            return {"intent": "unknown", "requires_context": []}
 
-    def rectify_code(self, original_code: str, instruction: str) -> str:
-        """Rectifies/modifies the original code according to the instruction using Ollama."""
+    def rectify_code(self, original_code: str, instruction: str, active_window_title: str = "") -> str:
+        """Rectifies/modifies the original code or text according to the instruction using Ollama."""
         if self.mode == "mock":
             # Mock mode returns a hardcoded comment change for testing
             return f"# Rectified: {instruction}\n" + original_code
 
-        system_prompt = (
-            "You are an expert software developer.\n"
-            "Your task is to modify the provided source code according to the user's instruction.\n"
-            "Return ONLY the updated source code. Do not include any explanations, markdown code blocks, "
-            "or text outside the code. If no changes are needed, return the original code unchanged."
+        active_lower = active_window_title.lower()
+        is_editor = (
+            any(x in active_lower for x in ("notepad", "visual studio code", "vs code", "code -"))
+            or any(active_lower.endswith(ext) for ext in (".py", ".js", ".json", ".txt", ".html", ".css", ".cpp", ".c"))
         )
 
-        prompt_text = (
-            f"Original Code:\n{original_code}\n\n"
-            f"Instruction: {instruction}\n\n"
-            f"Updated Code:"
-        )
+        if is_editor or not active_window_title:
+            system_prompt = (
+                "You are an expert software developer.\n"
+                "Your task is to modify the provided source code according to the user's instruction.\n"
+                "Return ONLY the updated source code. Do not include any explanations, markdown code blocks, "
+                "or text outside the code. If no changes are needed, return the original code unchanged."
+            )
+            prompt_text = (
+                f"Original Code:\n{original_code}\n\n"
+                f"Instruction: {instruction}\n\n"
+                f"Updated Code:"
+            )
+        else:
+            system_prompt = (
+                "You are a helpful AI assistant.\n"
+                "Your task is to draft, modify, or rewrite text according to the user's instruction.\n"
+                "Return ONLY the resulting text. Do not include any explanations, markdown blocks, "
+                "or extra conversational text."
+            )
+            prompt_text = (
+                f"Original Text:\n{original_code}\n\n"
+                f"Instruction: {instruction}\n\n"
+                f"Updated Text:"
+            )
 
         payload = {
             "model": config.OLLAMA_MODEL,

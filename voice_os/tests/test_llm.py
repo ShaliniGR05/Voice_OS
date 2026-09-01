@@ -46,7 +46,7 @@ class TestLocalLLM(unittest.TestCase):
             llm = LocalLLM(mode="ollama")
             # Use a prompt that bypasses rule-based matching
             result = llm.process("create a folder named test")
-            self.assertEqual(result, {"intent": "unknown"})
+            self.assertEqual(result, {"intent": "unknown", "requires_context": []})
 
     @patch("requests.get")
     def test_is_online_ollama_success(self, mock_get) -> None:

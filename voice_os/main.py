@@ -79,52 +79,62 @@ def main() -> None:
                         or any(active_title_lower.endswith(ext) for ext in (".py", ".js", ".json", ".txt", ".html", ".css", ".cpp", ".c"))
                     )
                     
-                    if not is_editor:
-                        if active_title:
-                            print(f"Screen Context (Active Window): {active_title}")
-                        print("Error: VS Code or Notepad must be active to modify code.")
-                        print("Result: Deactivating agentic mode.")
-                        agentic_mode = False
-                        continue
-                    
-                    print(f"Screen Context (Active Window): {active_title}")
-                    print("Processing code rectification in agentic mode...", end="", flush=True)
+                    if active_title:
+                        print(f"Screen Context (Active Window): {active_title}")
+                    print("Processing task in agentic mode...", end="", flush=True)
                     
                     import pyautogui
                     import pyperclip
                     import time
                     
-                    pyautogui.hotkey('ctrl', 'a')
-                    time.sleep(0.2)
                     pyautogui.hotkey('ctrl', 'c')
                     time.sleep(0.2)
                     
-                    original_code = pyperclip.paste()
-                    rectified_code = llm.rectify_code(original_code, clean_line)
+                    original_text = pyperclip.paste()
+                    rectified_text = llm.rectify_code(original_text, clean_line, active_window_title=active_title or "")
                     
-                    pyperclip.copy(rectified_code)
+                    pyperclip.copy(rectified_text)
                     pyautogui.hotkey('ctrl', 'v')
                     time.sleep(0.2)
-                    pyautogui.hotkey('ctrl', 's')
+                    if is_editor:
+                        pyautogui.hotkey('ctrl', 's')
                     
                     print(" [Done]")
-                    print("Result: Code rectified successfully. Returning to normal mode.")
+                    print("Result: Task processed successfully. Returning to normal mode.")
+                    try:
+                        import winsound
+                        winsound.Beep(1200, 200)
+                        winsound.Beep(1000, 200)
+                    except:
+                        pass
                     agentic_mode = False
                     continue
 
-                # 6. Process with LocalLLM
-                active_title = llm._get_active_window_title()
-                if active_title:
-                    print(f"Screen Context (Active Window): {active_title}")
-
-                print("Processing intent...", end="", flush=True)
-                intent_result = llm.process(
-                    clean_line,
-                    active_window_title=active_title,
-                    current_dir=executor.current_dir,
-                    history=history
-                )
+                # 6. Process with LocalLLM (Stage 1: Intent Classification)
+                print("Classifying intent...", end="", flush=True)
+                intent_result = llm.classify_intent(clean_line, history=history)
                 print(" [Done]")
+
+                requires_context = intent_result.get("requires_context", [])
+                active_title = None
+
+                # 6.5 Stage 2: Context Resolution if needed
+                if requires_context and intent_result.get("intent") == "need_context":
+                    context_data = {}
+                    if "active_window" in requires_context:
+                        active_title = llm._get_active_window_title()
+                        context_data["active_window"] = active_title
+                        if active_title:
+                            print(f"Screen Context Fetched (Active Window): {active_title}")
+                    
+                    if "current_directory" in requires_context:
+                        context_data["current_directory"] = executor.current_dir
+                        print(f"Context Fetched (Current Directory): {executor.current_dir}")
+                    
+                    print("Resolving intent with context...", end="", flush=True)
+                    intent_result = llm.resolve_intent(clean_line, context_data, history=history)
+                    print(" [Done]")
+
                 print("Response:")
                 print(intent_result)
 
@@ -136,6 +146,12 @@ def main() -> None:
                 # Check if this command activated agentic mode
                 if intent_result.get("intent") == "agentic_mode":
                     agentic_mode = True
+                    try:
+                        import winsound
+                        winsound.Beep(1000, 200)
+                        winsound.Beep(1200, 200)
+                    except:
+                        pass
 
                 # 7. Execute command on OS
                 print("Executing command...", end="", flush=True)
@@ -214,52 +230,62 @@ def main() -> None:
                         or any(active_title_lower.endswith(ext) for ext in (".py", ".js", ".json", ".txt", ".html", ".css", ".cpp", ".c"))
                     )
                     
-                    if not is_editor:
-                        if active_title:
-                            print(f"Screen Context (Active Window): {active_title}")
-                        print("Error: VS Code or Notepad must be active to modify code.")
-                        print("Result: Deactivating agentic mode.")
-                        agentic_mode = False
-                        continue
-                    
-                    print(f"Screen Context (Active Window): {active_title}")
-                    print("Processing code rectification in agentic mode...", end="", flush=True)
+                    if active_title:
+                        print(f"Screen Context (Active Window): {active_title}")
+                    print("Processing task in agentic mode...", end="", flush=True)
                     
                     import pyautogui
                     import pyperclip
                     import time
                     
-                    pyautogui.hotkey('ctrl', 'a')
-                    time.sleep(0.2)
                     pyautogui.hotkey('ctrl', 'c')
                     time.sleep(0.2)
                     
-                    original_code = pyperclip.paste()
-                    rectified_code = llm.rectify_code(original_code, clean_line)
+                    original_text = pyperclip.paste()
+                    rectified_text = llm.rectify_code(original_text, clean_line, active_window_title=active_title or "")
                     
-                    pyperclip.copy(rectified_code)
+                    pyperclip.copy(rectified_text)
                     pyautogui.hotkey('ctrl', 'v')
                     time.sleep(0.2)
-                    pyautogui.hotkey('ctrl', 's')
+                    if is_editor:
+                        pyautogui.hotkey('ctrl', 's')
                     
                     print(" [Done]")
-                    print("Result: Code rectified successfully. Returning to normal mode.")
+                    print("Result: Task processed successfully. Returning to normal mode.")
+                    try:
+                        import winsound
+                        winsound.Beep(1200, 200)
+                        winsound.Beep(1000, 200)
+                    except:
+                        pass
                     agentic_mode = False
                     continue
 
-                # 6. Process with LocalLLM
-                active_title = llm._get_active_window_title()
-                if active_title:
-                    print(f"Screen Context (Active Window): {active_title}")
-
-                print("Processing intent...", end="", flush=True)
-                intent_result = llm.process(
-                    clean_line,
-                    active_window_title=active_title,
-                    current_dir=executor.current_dir,
-                    history=history
-                )
+                # 6. Process with LocalLLM (Stage 1: Intent Classification)
+                print("Classifying intent...", end="", flush=True)
+                intent_result = llm.classify_intent(clean_line, history=history)
                 print(" [Done]")
+
+                requires_context = intent_result.get("requires_context", [])
+                active_title = None
+
+                # 6.5 Stage 2: Context Resolution if needed
+                if requires_context and intent_result.get("intent") == "need_context":
+                    context_data = {}
+                    if "active_window" in requires_context:
+                        active_title = llm._get_active_window_title()
+                        context_data["active_window"] = active_title
+                        if active_title:
+                            print(f"Screen Context Fetched (Active Window): {active_title}")
+                    
+                    if "current_directory" in requires_context:
+                        context_data["current_directory"] = executor.current_dir
+                        print(f"Context Fetched (Current Directory): {executor.current_dir}")
+                    
+                    print("Resolving intent with context...", end="", flush=True)
+                    intent_result = llm.resolve_intent(clean_line, context_data, history=history)
+                    print(" [Done]")
+
                 print("Response:")
                 print(intent_result)
 
@@ -271,6 +297,12 @@ def main() -> None:
                 # Check if this command activated agentic mode
                 if intent_result.get("intent") == "agentic_mode":
                     agentic_mode = True
+                    try:
+                        import winsound
+                        winsound.Beep(1000, 200)
+                        winsound.Beep(1200, 200)
+                    except:
+                        pass
 
                 # 7. Execute command on OS
                 print("Executing command...", end="", flush=True)

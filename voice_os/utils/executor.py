@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import webbrowser
 from typing import Any, Dict, Optional
+import time
 import pyautogui
 
 
@@ -63,8 +64,21 @@ class OSExecutor:
             return os.getcwd()
 
         loc_lower = location.lower().strip()
-        if loc_lower in ("c drive", "c:", "c"):
+        
+        # Handle common STT misrecognitions
+        if loc_lower in ("the drive", "drive", "dee drive"):
+            return "D:\\" if os.path.exists("D:\\") else "C:\\"
+        elif loc_lower in ("see drive", "sea drive", "c-drive"):
             return "C:\\"
+            
+        if len(loc_lower) == 2 and loc_lower[1] == ":" and loc_lower[0].isalpha():
+            return loc_lower.upper() + "\\"
+        elif len(loc_lower) == 1 and loc_lower.isalpha():
+            return loc_lower.upper() + ":\\"
+        elif loc_lower.endswith(" drive") and len(loc_lower) == 7 and loc_lower[0].isalpha():
+            return loc_lower[0].upper() + ":\\"
+        elif loc_lower.endswith("drive") and len(loc_lower) == 6 and loc_lower[0].isalpha():
+            return loc_lower[0].upper() + ":\\"
 
         user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
 
@@ -312,8 +326,6 @@ class OSExecutor:
         if not os.path.exists(folder_path):
             if is_explorer and folder_name:
                 # Interactively try to open it by typing to select and pressing Enter
-                import pyautogui
-                import time
                 pyautogui.write(folder_name, interval=0.05)
                 time.sleep(0.2)
                 pyautogui.press('enter')
@@ -345,8 +357,6 @@ class OSExecutor:
         is_explorer = active_window_title and ("File Explorer" in active_window_title or "Explorer" in active_window_title)
 
         if is_explorer:
-            import pyautogui
-            import time
             if app_name:
                 pyautogui.hotkey('ctrl', 'l')
                 time.sleep(0.1)

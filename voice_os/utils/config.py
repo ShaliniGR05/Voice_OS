@@ -40,6 +40,6 @@ PAUSE_THRESHOLD = 0.8             # Seconds of silence before a phrase is consid
 # LLM Configuration
 LLM_MODE = "ollama"               # Can be "ollama" or "mock"
 OLLAMA_API_URL = "http://localhost:11434"
-OLLAMA_MODEL = "qwen:latest"
+OLLAMA_MODEL = "llama3.1:latest"
 # OLLAMA_API_URL = "https://uncomforted-agnatical-orion.ngrok-free.dev"
 # OLLAMA_MODEL = "ornith:35b"

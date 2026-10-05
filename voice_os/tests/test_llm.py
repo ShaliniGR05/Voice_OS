@@ -1,10 +1,17 @@
 import unittest
 from unittest.mock import patch
 from voice_os.llm.local_llm import LocalLLM
+from voice_os.utils.context_cache import ContextCache
 
 
 class TestLocalLLM(unittest.TestCase):
     """Unit tests for the LocalLLM processing class."""
+
+    def setUp(self) -> None:
+        ContextCache.reset_instance()
+
+    def tearDown(self) -> None:
+        ContextCache.reset_instance()
 
     def test_mock_open_application(self) -> None:
         """Verify that mock mode parses open_application commands."""
@@ -183,11 +190,34 @@ class TestLocalLLM(unittest.TestCase):
         self.assertEqual(res_saran.get("profile"), "SARAN")
 
     def test_mock_general_click(self) -> None:
-        """Verify that mock mode parses general click commands (e.g. click the first link)."""
+        """Verify that mock mode parses general click commands."""
         llm = LocalLLM(mode="mock")
-        result = llm.process("click the first link")
+        result = llm.process("click the button")
         self.assertEqual(result.get("intent"), "mouse_click")
         self.assertEqual(result.get("button"), "left")
+
+    def test_mock_open_link(self) -> None:
+        """Verify that mock mode parses link opening and ordinal references."""
+        llm = LocalLLM(mode="mock")
+        res1 = llm.process("open the first link")
+        self.assertEqual(res1.get("intent"), "open_link")
+        self.assertEqual(res1.get("index"), 1)
+
+        res2 = llm.process("open the first")
+        self.assertEqual(res2.get("intent"), "open_link")
+        self.assertEqual(res2.get("index"), 1)
+
+        res3 = llm.process("the first")
+        self.assertEqual(res3.get("intent"), "open_link")
+        self.assertEqual(res3.get("index"), 1)
+
+        res4 = llm.process("open the second result")
+        self.assertEqual(res4.get("intent"), "open_link")
+        self.assertEqual(res4.get("index"), 2)
+
+        res5 = llm.process("open the link")
+        self.assertEqual(res5.get("intent"), "open_link")
+        self.assertEqual(res5.get("index"), 1)
 
     def test_mock_double_click(self) -> None:
         """Verify that mock mode parses double click commands."""
@@ -227,6 +257,32 @@ class TestLocalLLM(unittest.TestCase):
         llm = LocalLLM(mode="mock")
         result = llm.process("open it", history=[])
         self.assertEqual(result.get("intent"), "unknown")
+
+    def test_mock_pronoun_resolution_close_it_after_open_application(self) -> None:
+        """Verify that 'close it' resolves to closing the last opened application."""
+        llm = LocalLLM(mode="mock")
+        history = [
+            {
+                "command": "open Chrome",
+                "intent": {"intent": "open_application", "application": "chrome", "profile": None}
+            }
+        ]
+        result = llm.process("close it", history=history)
+        self.assertEqual(result.get("intent"), "close_application")
+        self.assertEqual(result.get("application"), "chrome")
+
+    def test_mock_pronoun_resolution_close_it_after_open_folder(self) -> None:
+        """Verify that 'close it' resolves to closing the active folder via Alt+F4."""
+        llm = LocalLLM(mode="mock")
+        history = [
+            {
+                "command": "open HTML folder",
+                "intent": {"intent": "open_folder", "folder_name": "HTML"}
+            }
+        ]
+        result = llm.process("close it", history=history)
+        self.assertEqual(result.get("intent"), "keyboard_press")
+        self.assertEqual(result.get("keys"), ["alt", "f4"])
 
     @patch("requests.post")
     def test_ollama_prompt_includes_context(self, mock_post) -> None:
@@ -345,7 +401,21 @@ class TestLocalLLM(unittest.TestCase):
         result = llm._clean_code_output(raw)
         self.assertEqual(result, "print('hello')")
 
+    def test_rectify_code_intent_detection(self) -> None:
+        """Verify that phrases like 'correct the error in the code' map to rectify_code intent."""
+        llm = LocalLLM(mode="mock")
+        for phrase in [
+            "correct the error in the code",
+            "fix the code",
+            "review and correct the code",
+            "rectify the code"
+        ]:
+            result = llm.process(phrase)
+            self.assertEqual(result.get("intent"), "rectify_code", f"Failed for '{phrase}'")
+            self.assertEqual(result.get("instruction"), phrase)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

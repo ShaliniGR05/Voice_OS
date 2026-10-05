@@ -31,6 +31,7 @@ CHANNELS = 1         # Mono audio
 
 # Temporary files directory
 TEMP_DIR = os.path.join(WORKSPACE_DIR, "temp")
+CACHE_FILE = os.path.join(TEMP_DIR, "context_cache.json")
 
 # Voice Activity Detection (VAD) / Recognition Settings
 ENERGY_THRESHOLD = 300            # Default threshold for speech recognition

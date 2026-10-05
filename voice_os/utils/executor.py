@@ -7,13 +7,16 @@ from typing import Any, Dict, Optional
 import time
 import pyautogui
 
+from voice_os.utils.context_cache import ContextCache
+
 
 class OSExecutor:
     """Executes structured intents on the Windows Operating System."""
 
-    def __init__(self) -> None:
+    def __init__(self, cache: Optional[ContextCache] = None) -> None:
         self.current_dir = os.path.expanduser("~")
         self.dir_history = []  # Stack of {"type": "folder"|"app", "value": str}
+        self.cache = cache or ContextCache.get_instance()
 
     # Common application name to executable mapping for launch/kill
     APP_MAPPING = {
@@ -28,6 +31,9 @@ class OSExecutor:
         "fileexplorer": "explorer.exe",
         "file explorer": "explorer.exe",
         "file_explorer": "explorer.exe",
+        "vs code": "code",
+        "vscode": "code",
+        "visual studio code": "code",
     }
 
     def execute(self, intent_data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
@@ -220,20 +226,24 @@ class OSExecutor:
                     profile_dir = self._find_chrome_profile_directory(profile)
                     subprocess.Popen([chrome_path, f"--profile-directory={profile_dir}"])
                     self.dir_history.append({"type": "app", "value": "chrome"})
+                    self.cache.record_opened_app("chrome")
                     return f"Opening Chrome with profile directory: {profile_dir}"
                 else:
                     subprocess.Popen(chrome_path)
                     self.dir_history.append({"type": "app", "value": "chrome"})
+                    self.cache.record_opened_app("chrome")
                     return "Opening application: chrome"
             except Exception as e:
                 if profile:
                     profile_dir = self._find_chrome_profile_directory(profile)
                     subprocess.Popen(f'start chrome.exe --profile-directory="{profile_dir}"', shell=True)
                     self.dir_history.append({"type": "app", "value": "chrome"})
+                    self.cache.record_opened_app("chrome")
                     return f"Opening Chrome (fallback shell) with profile directory: {profile_dir}"
                 else:
                     subprocess.Popen("start chrome.exe", shell=True)
                     self.dir_history.append({"type": "app", "value": "chrome"})
+                    self.cache.record_opened_app("chrome")
                     return "Opening application: chrome"
 
         # Try direct mapping
@@ -241,6 +251,7 @@ class OSExecutor:
             try:
                 subprocess.Popen(f"start {exe_name}", shell=True)
                 self.dir_history.append({"type": "app", "value": exe_name[:-4] if exe_name.endswith(".exe") else exe_name})
+                self.cache.record_opened_app(app_name_clean)
                 return f"Opening application: {app_name}"
             except Exception as e:
                 return f"Failed to open mapping {app_name}: {e}"
@@ -251,6 +262,7 @@ class OSExecutor:
             try:
                 os.startfile(shortcut)
                 self.dir_history.append({"type": "app", "value": app_name_clean})
+                self.cache.record_opened_app(app_name_clean)
                 return f"Opening application shortcut: {os.path.basename(shortcut)}"
             except Exception as e:
                 return f"Failed to open shortcut {shortcut}: {e}"
@@ -259,17 +271,43 @@ class OSExecutor:
         try:
             subprocess.Popen(f"start {app_name_clean}", shell=True)
             self.dir_history.append({"type": "app", "value": app_name_clean})
+            self.cache.record_opened_app(app_name_clean)
             return f"Opening application: {app_name}"
         except Exception as e:
             return f"Could not find or open application: {app_name}. Error: {e}"
 
-    def _execute_close_application(self, data: Dict[str, Any]) -> str:
+    def _execute_close_application(self, data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
         app_name = data.get("application")
-        if not app_name:
-            return "Application name is missing."
+
+        # Resolve pronoun or generic target from context cache or active window
+        if not app_name or app_name.lower().strip() in (
+            "it", "this", "that", "the app", "the application", "app", "application",
+            "the file", "file", "the folder", "folder", "the window", "window", "everything"
+        ):
+            resolved = self.cache.resolve_close_target(app_name, active_window_title)
+            action = resolved.get("action")
+            target = resolved.get("target")
+
+            if action in ("keyboard_press", "close_folder") or target == "explorer":
+                keys = resolved.get("keys", ["alt", "f4"])
+                pyautogui.hotkey(*keys)
+                self.cache.pop_last_opened()
+                return f"Closed window: {target or 'active window'}"
+
+            if target and target != "it":
+                app_name = target
+            else:
+                return "No active application or context found to close."
 
         app_name_lower = app_name.lower().strip()
         app_name_clean = app_name_lower.replace("_", " ")
+
+        # Safe handling for Explorer / folders: do not taskkill explorer.exe
+        if app_name_clean in ("explorer", "file explorer", "file_explorer", "folder"):
+            pyautogui.hotkey('alt', 'f4')
+            self.cache.record_closed_app(app_name)
+            return f"Closed folder window: {app_name}"
+
         exe_name = self.APP_MAPPING.get(app_name_lower) or self.APP_MAPPING.get(app_name_clean) or app_name_clean
         if not exe_name.endswith(".exe"):
             exe_name += ".exe"
@@ -281,8 +319,14 @@ class OSExecutor:
             text=True
         )
         if result.returncode == 0:
+            self.cache.record_closed_app(app_name)
             return f"Closed application: {app_name}"
         else:
+            # Fallback: if taskkill failed, try Alt+F4 if the active window matches
+            if active_window_title and app_name_lower in active_window_title.lower():
+                pyautogui.hotkey('alt', 'f4')
+                self.cache.record_closed_app(app_name)
+                return f"Closed application window: {app_name}"
             return f"Failed to close application {app_name}: {result.stderr.strip()}"
 
     def _execute_open_folder(self, data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
@@ -335,6 +379,7 @@ class OSExecutor:
         # Push the previous folder path to history
         self.dir_history.append({"type": "folder", "value": self.current_dir})
         self.current_dir = folder_path
+        self.cache.record_opened_folder(folder_path)
 
         if is_explorer:
             pyautogui.hotkey('ctrl', 'l')
@@ -354,6 +399,98 @@ class OSExecutor:
         if not file_name:
             return "File name is missing."
 
+        found_path = None
+        # Try exact matches first
+        possible_paths = [
+            os.path.abspath(file_name),
+            os.path.join(self.current_dir, file_name),
+            os.path.join(self._get_location_path("desktop"), file_name),
+            os.path.join(self._get_location_path("documents"), file_name),
+        ]
+        
+        for path in possible_paths:
+            if os.path.exists(path) and os.path.isfile(path):
+                found_path = path
+                break
+
+        # If not found exactly, try fuzzy matching in current_dir
+        if not found_path and os.path.exists(self.current_dir):
+            file_name_lower = file_name.lower().strip()
+            
+            # Extract potential extension from phrases like "py file", "html file", "text file"
+            target_ext = None
+            if file_name_lower.endswith(" file"):
+                ext_prefix = file_name_lower[:-5].strip()
+                if ext_prefix in ("py", "python"):
+                    target_ext = ".py"
+                elif ext_prefix == "html":
+                    target_ext = ".html"
+                elif ext_prefix in ("text", "txt"):
+                    target_ext = ".txt"
+                elif ext_prefix == "pdf":
+                    target_ext = ".pdf"
+                elif ext_prefix in ("js", "javascript"):
+                    target_ext = ".js"
+                elif ext_prefix == "css":
+                    target_ext = ".css"
+                elif ext_prefix == "json":
+                    target_ext = ".json"
+                elif ext_prefix in ("doc", "word"):
+                    target_ext = ".docx"
+                
+            try:
+                items = os.listdir(self.current_dir)
+                files = [f for f in items if os.path.isfile(os.path.join(self.current_dir, f))]
+                
+                # 1. If looking for a specific extension and there's one such file
+                if target_ext:
+                    ext_files = [f for f in files if f.lower().endswith(target_ext)]
+                    if len(ext_files) == 1:
+                        found_path = os.path.join(self.current_dir, ext_files[0])
+                        file_name = ext_files[0]
+                
+                # 2. If user just said "the file" or "this file" and there's exactly one file
+                elif not found_path and file_name_lower in ("the file", "this file", "that file", "a file"):
+                    if len(files) == 1:
+                        found_path = os.path.join(self.current_dir, files[0])
+                        file_name = files[0]
+                        
+                # 3. Simple substring match
+                elif not found_path:
+                    # Clean up common spoken artifacts for the search
+                    search_term = file_name_lower
+                    if search_term.startswith("the "):
+                        search_term = search_term[4:].strip()
+                    if search_term.endswith(" file"):
+                        search_term = search_term[:-5].strip()
+                        
+                    if search_term:
+                        for f in files:
+                            f_lower = f.lower()
+                            if search_term in f_lower or f_lower.startswith(search_term):
+                                found_path = os.path.join(self.current_dir, f)
+                                file_name = f
+                                break
+            except Exception:
+                pass
+
+        # 1. If we successfully resolved the absolute path, open it directly (fastest and most reliable)
+        if found_path:
+            if app_name:
+                app_name_lower = app_name.lower().strip()
+                exe = self.APP_MAPPING.get(app_name_lower, app_name)
+                # Use os.system with 'start' to decouple the process properly. 
+                # UWP apps (like Windows 11 Notepad) launched via Popen can be forcefully terminated.
+                command = f'start "" "{exe}" "{found_path}"'
+                os.system(command)
+                self.cache.record_opened_file(found_path, app=app_name)
+                return f"Opened file: {found_path} with {app_name}"
+            else:
+                os.startfile(found_path)
+                self.cache.record_opened_file(found_path)
+                return f"Opened file: {found_path}"
+                
+        # 2. Fallback: If absolute path isn't known but File Explorer is active, try typing it
         is_explorer = active_window_title and ("File Explorer" in active_window_title or "Explorer" in active_window_title)
 
         if is_explorer:
@@ -371,29 +508,6 @@ class OSExecutor:
                 pyautogui.press('enter')
                 return f"Attempted to open file '{file_name}' interactively."
 
-        # Fallback to absolute search if not in Explorer
-        possible_paths = [
-            os.path.abspath(file_name),
-            os.path.join(self.current_dir, file_name),
-            os.path.join(self._get_location_path("desktop"), file_name),
-            os.path.join(self._get_location_path("documents"), file_name),
-        ]
-        
-        found_path = None
-        for path in possible_paths:
-            if os.path.exists(path) and os.path.isfile(path):
-                found_path = path
-                break
-                
-        if found_path:
-            if app_name:
-                exe = self.APP_MAPPING.get(app_name, app_name)
-                subprocess.Popen(f'start {exe} "{found_path}"', shell=True)
-                return f"Opened file: {found_path} with {app_name}"
-            else:
-                os.startfile(found_path)
-                return f"Opened file: {found_path}"
-                
         return f"File not found: {file_name}"
 
     def _execute_create_folder(self, data: Dict[str, Any]) -> str:
@@ -406,6 +520,7 @@ class OSExecutor:
         folder_path = os.path.join(base_path, folder_name)
 
         os.makedirs(folder_path, exist_ok=True)
+        self.cache.record_created_folder(folder_name, location=location, full_path=folder_path)
         return f"Created folder: {folder_path}"
 
     def _execute_delete_file(self, data: Dict[str, Any]) -> str:
@@ -519,6 +634,8 @@ class OSExecutor:
             url = "https://" + url
 
         webbrowser.open(url)
+        self.cache.record_opened_app("chrome", metadata={"url": url})
+        self.dir_history.append({"type": "app", "value": "chrome"})
         return f"Opening website: {url}"
 
     def _execute_search_web(self, data: Dict[str, Any]) -> str:
@@ -527,6 +644,8 @@ class OSExecutor:
             return "Search query is missing."
 
         webbrowser.open(f"https://www.google.com/search?q={query}")
+        self.cache.record_opened_app("chrome", metadata={"query": query})
+        self.dir_history.append({"type": "app", "value": "chrome"})
         return f"Searching the web for: {query}"
 
     def _execute_keyboard_type(self, data: Dict[str, Any]) -> str:
@@ -561,10 +680,11 @@ class OSExecutor:
             pyautogui.press(keys_list[0])
             return f"Pressed key: {keys_list[0]}"
 
-    def _execute_mouse_click(self, data: Dict[str, Any]) -> str:
+    def _execute_mouse_click(self, data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
         button = data.get("button") or "left"
         x = data.get("x")
         y = data.get("y")
+        target = data.get("target")
 
         button = button.lower()
         if button not in ("left", "right", "middle", "double"):
@@ -573,14 +693,21 @@ class OSExecutor:
         if x is not None and y is not None:
             pyautogui.click(x=x, y=y, button=button)
             return f"Performed {button} click at coordinates ({x}, {y})"
+        elif target:
+            from voice_os.utils.screen_vision import locate_and_click_element
+            success, msg = locate_and_click_element(
+                target, button=button, double=False, active_window_title=active_window_title
+            )
+            return msg
         else:
             pyautogui.click(button=button)
             return f"Performed {button} click at current mouse position"
 
-    def _execute_mouse_double_click(self, data: Dict[str, Any]) -> str:
+    def _execute_mouse_double_click(self, data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
         button = data.get("button") or "left"
         x = data.get("x")
         y = data.get("y")
+        target = data.get("target")
 
         button = button.lower()
         if button not in ("left", "right", "middle"):
@@ -589,6 +716,12 @@ class OSExecutor:
         if x is not None and y is not None:
             pyautogui.doubleClick(x=x, y=y, button=button)
             return f"Performed double click at coordinates ({x}, {y})"
+        elif target:
+            from voice_os.utils.screen_vision import locate_and_click_element
+            success, msg = locate_and_click_element(
+                target, button=button, double=True, active_window_title=active_window_title
+            )
+            return msg
         else:
             pyautogui.doubleClick(button=button)
             return f"Performed double click at current mouse position"
@@ -629,9 +762,15 @@ class OSExecutor:
             pyautogui.scroll(clicks)
         return f"Scrolled mouse {direction} by {amount} units"
 
-    def _execute_navigate_back(self, data: Dict[str, Any]) -> str:
+    def _execute_navigate_back(self, data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
+        # If an active window or browser is in the foreground, send Alt+Left (Back)
+        if active_window_title:
+            pyautogui.hotkey('alt', 'left')
+            return f"Navigated back in '{active_window_title}'"
+
         if not self.dir_history:
-            return "Cannot go back, history is empty."
+            pyautogui.hotkey('alt', 'left')
+            return "Navigated back."
         
         last_action = self.dir_history.pop()
         action_type = last_action.get("type")
@@ -693,5 +832,23 @@ class OSExecutor:
         return "Unknown command. No action taken."
 
     def _execute_agentic_mode(self, data: Dict[str, Any]) -> str:
-        return "Agentic mode activated. Please describe the changes you want to make to the code."
+        return "Agentic mode activated. Please describe your task (e.g. code changes, drafting an email, or writing text)."
+
+    def _execute_rectify_code(self, data: Dict[str, Any]) -> str:
+        instruction = data.get("instruction", "")
+        return f"Code modification triggered: {instruction}"
+
+    def _execute_close_folder(self, data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
+        pyautogui.hotkey('alt', 'f4')
+        self.cache.pop_last_opened()
+        return "Closed active folder window."
+
+    def _execute_open_link(self, data: Dict[str, Any], active_window_title: Optional[str] = None) -> str:
+        index = data.get("index") or 1
+        target = data.get("target")
+        from voice_os.utils.screen_vision import open_search_result_or_link
+        success, msg = open_search_result_or_link(index=index, target=target, active_window_title=active_window_title)
+        return msg
+
+
 

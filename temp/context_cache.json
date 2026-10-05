@@ -1,0 +1,15 @@
+{
+  "open_stack": [
+    {
+      "item_type": "app",
+      "name": "chrome",
+      "path": null,
+      "app": null,
+      "metadata": {},
+      "timestamp": 1791191381.3009317
+    }
+  ],
+  "closed_stack": [],
+  "last_created": null,
+  "current_dir": null
+}

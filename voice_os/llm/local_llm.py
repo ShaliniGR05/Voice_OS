@@ -1,6 +1,7 @@
 import json
+import re
 import requests
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from voice_os.utils import config
 
 
@@ -9,11 +10,11 @@ class LocalLLM:
 
     # Supported intents list for validation
     SUPPORTED_INTENTS = {
-        "open_application", "close_application", "open_folder", "create_folder",
+        "open_application", "close_application", "open_folder", "create_folder", "close_folder",
         "open_file", "delete_file", "rename_file", "copy_file", "move_file", "search_file",
-        "shutdown", "restart", "sleep", "lock_screen", "open_website", "search_web",
+        "shutdown", "restart", "sleep", "lock_screen", "open_website", "search_web", "open_link",
         "keyboard_type", "keyboard_press", "mouse_click", "mouse_double_click", "mouse_move", "mouse_scroll",
-        "navigate_back", "list_files", "agentic_mode", "need_context", "unknown"
+        "navigate_back", "list_files", "agentic_mode", "rectify_code", "need_context", "unknown"
     }
 
     JSON_SCHEMA = {
@@ -48,6 +49,8 @@ class LocalLLM:
                         "type": "array",
                         "items": {"type": "string"}
                     },
+                    "target": {"type": ["string", "null"]},
+                    "index": {"type": ["integer", "null"]},
                     "button": {"type": ["string", "null"], "enum": ["left", "right", "middle", None]},
                     "x": {"type": ["integer", "null"]},
                     "y": {"type": ["integer", "null"]},
@@ -66,9 +69,10 @@ Your ONLY job is to convert the user's spoken command into structured JSON match
 Only output JSON. No markdown, no explanations, no chat.
 
 RULES:
-1. If the user's command is context-dependent (e.g. "close this tab", "click the button", "what folder am I in?"), you MUST output intent="need_context" and list the required context in 'requires_context'. Do NOT guess.
-   - Use "active_window" if the command depends on the screen or active application.
-   - Use "current_directory" if the command depends on the current file path.
+1. You are provided with the user's Active Window and Current Directory context in the prompt. You MUST use this context to resolve ambiguous commands (e.g., "close this tab", "open the file").
+   - NEVER output 'need_context'. Always determine the specific action intent.
+   - For example, if they say "open the file", map to 'open_file' with file_name="the file".
+   - Always output an empty array [] for 'requires_context'.
 2. If the command is self-contained (e.g. "open D drive", "open chrome"), output the correct intent and leave 'requires_context' empty [].
 3. Classify the user command into one of the supported intents.
 4. Active Window Context:
@@ -88,11 +92,13 @@ RULES:
    - The 'keys' parameter must be an array of strings representing individual keys (e.g. ["ctrl", "alt", "del"], ["enter"]). Split combinations into separate strings.
 8. Default coordinates (x, y) to null unless explicitly specified in the query. Never invent coordinates (e.g. never return 0 or default to 0).
 9. Map "move mouse ..." to 'mouse_move', NEVER to 'move_file'.
-10. For conversational input (e.g. "hello", "how are you"), exit commands ("exit", "quit"), or unsupported actions, map to intent 'unknown' with empty arguments.
-11. Resolve ambiguous references (e.g., "it", "this", "that") using the provided history or context.
+10. Links and Search Results:
+    - Commands to open or click search results or links (e.g. "open the first link", "open the first", "the first", "the first link", "open first link", "open the second link", "click the first result", "click link X") MUST map to 'open_link' with the appropriate 'index' (e.g. 1, 2) or 'target' parameter, NEVER to 'keyboard_press'.
+11. For conversational input (e.g. "hello", "how are you"), exit commands ("exit", "quit"), or unsupported actions, map to intent 'unknown' with empty arguments.
+12. Resolve ambiguous references (e.g., "it", "this", "that") using the provided history or context.
 
 SUPPORTED INTENTS:
-open_application, close_application, open_folder, create_folder, list_files, open_file, delete_file, rename_file, copy_file, move_file, search_file, shutdown, restart, sleep, lock_screen, open_website, search_web, keyboard_type, keyboard_press, mouse_click, mouse_double_click, mouse_move, mouse_scroll, navigate_back, agentic_mode, need_context, unknown
+open_application, close_application, open_folder, create_folder, list_files, open_file, delete_file, rename_file, copy_file, move_file, search_file, shutdown, restart, sleep, lock_screen, open_website, search_web, open_link, keyboard_type, keyboard_press, mouse_click, mouse_double_click, mouse_move, mouse_scroll, navigate_back, agentic_mode, rectify_code, need_context, unknown
 
 EXAMPLES:
 Command: "open Chrome"
@@ -149,6 +155,18 @@ Output: {"requires_context": [], "intent": "search_web", "arguments": {"query": 
 Command: "search actor"
 Output: {"requires_context": [], "intent": "search_web", "arguments": {"query": "actor"}}
 
+Command: "open the first link"
+Output: {"requires_context": [], "intent": "open_link", "arguments": {"index": 1, "target": null}}
+
+Command: "open the first"
+Output: {"requires_context": [], "intent": "open_link", "arguments": {"index": 1, "target": null}}
+
+Command: "the first"
+Output: {"requires_context": [], "intent": "open_link", "arguments": {"index": 1, "target": null}}
+
+Command: "open the second result"
+Output: {"requires_context": [], "intent": "open_link", "arguments": {"index": 2, "target": null}}
+
 Command: "change to agentic mode"
 Output: {"requires_context": [], "intent": "agentic_mode", "arguments": {}}
 
@@ -170,15 +188,18 @@ Command: "tell me a joke"
 Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
 """
 
-    def __init__(self, mode: Optional[str] = None) -> None:
+    def __init__(self, mode: Optional[str] = None, cache: Optional[Any] = None) -> None:
         """Initializes the LocalLLM processor.
 
         Args:
             mode: Mode of operation, either "mock" or "ollama". Defaults to config.LLM_MODE.
+            cache: Optional ContextCache instance for session tracking and pronoun resolution.
         """
         self.mode = mode or config.LLM_MODE
         if self.mode not in ("mock", "ollama"):
             raise ValueError(f"Invalid LLM mode: {self.mode}. Must be 'mock' or 'ollama'.")
+        from voice_os.utils.context_cache import ContextCache
+        self.cache = cache or ContextCache.get_instance()
 
     def is_online(self) -> bool:
         """Checks if the LLM backend is online/reachable.
@@ -209,15 +230,20 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             pass
         return ""
 
-    def classify_intent(self, text: str, history: Optional[list] = None) -> Dict[str, Any]:
+    def split_commands(self, text: str) -> List[str]:
+        """Splits compound spoken sentences into individual sub-commands."""
+        from voice_os.utils.command_splitter import split_compound_commands
+        return split_compound_commands(text)
+
+    def classify_intent(self, text: str, history: Optional[list] = None, active_window_title: Optional[str] = None, current_dir: Optional[str] = None) -> Dict[str, Any]:
         """Stage 1: Classify intent and determine if context is needed."""
         if self.mode == "mock":
-            res = self._process_mock(text, active_window_title=None, current_dir=None, history=history)
+            res = self._process_mock(text, active_window_title=active_window_title, current_dir=current_dir, history=history)
             if res.get("intent") in ("need_context", "unknown") or "tab" in text.lower():
                 res["requires_context"] = ["active_window"]
             return res
         else:
-            return self._process_ollama(text, active_window_title=None, current_dir=None, history=history)
+            return self._process_ollama(text, active_window_title=active_window_title, current_dir=current_dir, history=history)
 
     def resolve_intent(self, text: str, context_data: Dict[str, Any], history: Optional[list] = None) -> Dict[str, Any]:
         """Stage 2: Resolve intent using fetched context."""
@@ -278,6 +304,48 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
                             "application": cmd_intent.get("application"),
                             "profile": cmd_intent.get("profile")
                         })
+            if history is None:
+                resolved_open = self.cache.resolve_open_target(clean_text, history=history)
+                if resolved_open:
+                    return make_res(resolved_open)
+
+        # Pronoun resolution check for close commands in mock
+        if clean_text in (
+            "close it", "close that", "close this", "close", "close the app",
+            "close the application", "close the file", "close file",
+            "close the folder", "close the window", "close window", "exit it", "quit it"
+        ):
+            # Check history first if explicitly provided
+            if history:
+                for item in reversed(history):
+                    cmd_intent = item.get("intent", {})
+                    if cmd_intent.get("intent") == "open_application" and cmd_intent.get("application"):
+                        return make_res({
+                            "intent": "close_application",
+                            "application": cmd_intent.get("application")
+                        })
+                    elif cmd_intent.get("intent") == "open_folder":
+                        return make_res({"intent": "keyboard_press", "keys": ["alt", "f4"]})
+                    elif cmd_intent.get("intent") == "open_file" and cmd_intent.get("application"):
+                        return make_res({
+                            "intent": "close_application",
+                            "application": cmd_intent.get("application")
+                        })
+
+            resolved = self.cache.resolve_close_target(clean_text, active_window_title)
+            action = resolved.get("action")
+            target = resolved.get("target")
+            if action in ("keyboard_press", "close_folder") or target == "explorer":
+                return make_res({"intent": "keyboard_press", "keys": resolved.get("keys", ["alt", "f4"])})
+            elif action == "close_application" and target and target != "it":
+                return make_res({"intent": "close_application", "application": target})
+
+            if active_window_title:
+                from voice_os.utils.context_cache import extract_app_from_title
+                inferred = extract_app_from_title(active_window_title)
+                if inferred:
+                    return make_res({"intent": "close_application", "application": inferred})
+            return make_res({"intent": "unknown"})
 
         if "open chrome" in clean_text or "open application chrome" in clean_text:
             profile = None
@@ -308,6 +376,16 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
 
         if "agentic mode" in clean_text:
             return make_res({"intent": "agentic_mode"})
+
+        # Code rectification
+        code_keywords = [
+            "correct the error", "correct error", "fix the error", "fix error",
+            "correct the code", "correct code", "fix the code", "fix code",
+            "review and correct", "review the code", "rectify the code", "rectify code",
+            "modify the code", "modify code", "refactor the code", "refactor code"
+        ]
+        if any(kw in clean_text for kw in code_keywords):
+            return make_res({"intent": "rectify_code", "instruction": text.strip()})
 
         if "open youtube" in clean_text:
             return make_res({"intent": "open_website", "url": "youtube.com"})
@@ -362,6 +440,60 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
         if "press enter" in clean_text or "press key" in clean_text:
             return make_res({"intent": "keyboard_press", "keys": "enter"})
 
+        # Open link / search result in mock
+        ORDINAL_WORDS = {
+            "first": 1, "1st": 1, "one": 1, "1": 1,
+            "second": 2, "2nd": 2, "two": 2, "2": 2,
+            "third": 3, "3rd": 3, "three": 3, "3": 3,
+            "fourth": 4, "4th": 4, "four": 4, "4": 4,
+            "fifth": 5, "5th": 5, "five": 5, "5": 5,
+            "sixth": 6, "6th": 6, "six": 6, "6": 6,
+            "seventh": 7, "7th": 7, "seven": 7, "7": 7,
+            "eighth": 8, "8th": 8, "eight": 8, "8": 8,
+            "ninth": 9, "9th": 9, "nine": 9, "9": 9,
+            "tenth": 10, "10th": 10, "ten": 10, "10": 10,
+        }
+        ord_pattern = "|".join(ORDINAL_WORDS.keys())
+
+        if clean_text in (
+            "open the link", "open link", "click the link", "click link",
+            "click on the link", "click on link", "the link", "open that link", "open this link"
+        ):
+            return make_res({"intent": "open_link", "index": 1, "target": None})
+
+        ord_link_match = re.match(
+            rf"^(?:please\s+|now\s+)?(?:open|click|select|go\s+to|navigate\s+to)?\s*(?:on\s+)?(?:the\s+)?({ord_pattern})\s*(?:one|link|result|website|page|item)?$",
+            clean_text
+        )
+        if ord_link_match:
+            ord_word = ord_link_match.group(1).lower()
+            idx = ORDINAL_WORDS.get(ord_word, 1)
+            return make_res({"intent": "open_link", "index": idx, "target": None})
+
+        link_target_match = re.match(
+            r"^(?:please\s+|now\s+)?(?:open|click|select)\s*(?:on\s+)?(?:the\s+)?link\s+(?:called\s+|named\s+|to\s+|for\s+)?(.+)$",
+            clean_text
+        )
+        if link_target_match:
+            tgt = link_target_match.group(1).strip()
+            if tgt in ORDINAL_WORDS:
+                return make_res({"intent": "open_link", "index": ORDINAL_WORDS[tgt], "target": None})
+            return make_res({"intent": "open_link", "index": None, "target": tgt})
+
+        target_link_match = re.match(
+            r"^(?:please\s+|now\s+)?(?:open|click|select)\s*(?:on\s+)?(?:the\s+)?(.+?)\s+link$",
+            clean_text
+        )
+        if target_link_match:
+            raw_tgt = target_link_match.group(1).strip()
+            tgt = re.sub(r"^(?:the|this|that|a|an)\s+", "", raw_tgt, flags=re.IGNORECASE).strip()
+            if not tgt or tgt in ("the", "this", "that", "a"):
+                return make_res({"intent": "open_link", "index": 1, "target": None})
+            if tgt in ORDINAL_WORDS or raw_tgt in ORDINAL_WORDS:
+                idx = ORDINAL_WORDS.get(tgt) or ORDINAL_WORDS.get(raw_tgt, 1)
+                return make_res({"intent": "open_link", "index": idx, "target": None})
+            return make_res({"intent": "open_link", "index": None, "target": tgt})
+
         if "click" in clean_text:
             button = "left"
             if "right" in clean_text:
@@ -369,9 +501,17 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             elif "double" in clean_text:
                 button = "double"
             
+            raw_target = re.sub(
+                r"^(?:please\s+|now\s+)?(?:double\s*click|right\s*click|left\s*click|click)(?:\s+click)*\s*(?:on|at)?\s*(?:the|a)?\s*(?:button|icon|link|menu|file|folder)?\s*",
+                "",
+                clean_text,
+                flags=re.IGNORECASE
+            ).strip()
+            target = raw_target if raw_target and raw_target not in ("here", "there", "it", "this") else None
+
             if button == "double":
-                return make_res({"intent": "mouse_double_click", "button": "left", "x": None, "y": None})
-            return make_res({"intent": "mouse_click", "button": button, "x": None, "y": None})
+                return make_res({"intent": "mouse_double_click", "button": "left", "target": target, "x": None, "y": None})
+            return make_res({"intent": "mouse_click", "button": button, "target": target, "x": None, "y": None})
 
         if "move mouse up" in clean_text or "mouse move" in clean_text:
             return make_res({"intent": "mouse_move", "direction": "up", "distance": 100, "x": None, "y": None})
@@ -380,6 +520,8 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             return make_res({"intent": "mouse_scroll", "direction": "down", "amount": 3})
 
         if "go back" in clean_text or "come back" in clean_text or "navigate back" in clean_text:
+            if active_window_title:
+                return make_res({"intent": "keyboard_press", "keys": ["alt", "left"]})
             return make_res({"intent": "navigate_back"})
 
         if "list files" in clean_text or "show files" in clean_text or "access all files" in clean_text:
@@ -416,6 +558,16 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
         if "agentic mode" in clean:
             return {"intent": "agentic_mode"}
 
+        # --- Code rectification ---
+        code_keywords = [
+            "correct the error", "correct error", "fix the error", "fix error",
+            "correct the code", "correct code", "fix the code", "fix code",
+            "review and correct", "review the code", "rectify the code", "rectify code",
+            "modify the code", "modify code", "refactor the code", "refactor code"
+        ]
+        if any(kw in clean for kw in code_keywords):
+            return {"intent": "rectify_code", "instruction": text.strip()}
+
         # --- Browser tab actions (context-dependent) ---
         if re.search(r"\b(open\s+)?(new\s+tab|newtab)\b", clean):
             if is_browser:
@@ -427,15 +579,90 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
                 return {"intent": "keyboard_press", "keys": ["ctrl", "w"]}
             return {"intent": "unknown"}
 
+        # --- Open link / search result actions ---
+        ORDINAL_WORDS = {
+            "first": 1, "1st": 1, "one": 1, "1": 1,
+            "second": 2, "2nd": 2, "two": 2, "2": 2,
+            "third": 3, "3rd": 3, "three": 3, "3": 3,
+            "fourth": 4, "4th": 4, "four": 4, "4": 4,
+            "fifth": 5, "5th": 5, "five": 5, "5": 5,
+            "sixth": 6, "6th": 6, "six": 6, "6": 6,
+            "seventh": 7, "7th": 7, "seven": 7, "7": 7,
+            "eighth": 8, "8th": 8, "eight": 8, "8": 8,
+            "ninth": 9, "9th": 9, "nine": 9, "9": 9,
+            "tenth": 10, "10th": 10, "ten": 10, "10": 10,
+        }
+        ord_pattern = "|".join(ORDINAL_WORDS.keys())
+
+        if clean in (
+            "open the link", "open link", "click the link", "click link",
+            "click on the link", "click on link", "the link", "open that link", "open this link"
+        ):
+            return {"intent": "open_link", "index": 1, "target": None}
+
+        ord_link_match = re.match(
+            rf"^(?:please\s+|now\s+)?(?:open|click|select|go\s+to|navigate\s+to)?\s*(?:on\s+)?(?:the\s+)?({ord_pattern})\s*(?:one|link|result|website|page|item)?$",
+            clean
+        )
+        if ord_link_match:
+            ord_word = ord_link_match.group(1).lower()
+            idx = ORDINAL_WORDS.get(ord_word, 1)
+            return {"intent": "open_link", "index": idx, "target": None}
+
+        link_target_match = re.match(
+            r"^(?:please\s+|now\s+)?(?:open|click|select)\s*(?:on\s+)?(?:the\s+)?link\s+(?:called\s+|named\s+|to\s+|for\s+)?(.+)$",
+            clean
+        )
+        if link_target_match:
+            tgt = link_target_match.group(1).strip()
+            if tgt in ORDINAL_WORDS:
+                return {"intent": "open_link", "index": ORDINAL_WORDS[tgt], "target": None}
+            return {"intent": "open_link", "index": None, "target": tgt}
+
+        target_link_match = re.match(
+            r"^(?:please\s+|now\s+)?(?:open|click|select)\s*(?:on\s+)?(?:the\s+)?(.+?)\s+link$",
+            clean
+        )
+        if target_link_match:
+            raw_tgt = target_link_match.group(1).strip()
+            tgt = re.sub(r"^(?:the|this|that|a|an)\s+", "", raw_tgt, flags=re.IGNORECASE).strip()
+            if not tgt or tgt in ("the", "this", "that", "a"):
+                return {"intent": "open_link", "index": 1, "target": None}
+            if tgt in ORDINAL_WORDS or raw_tgt in ORDINAL_WORDS:
+                idx = ORDINAL_WORDS.get(tgt) or ORDINAL_WORDS.get(raw_tgt, 1)
+                return {"intent": "open_link", "index": idx, "target": None}
+            return {"intent": "open_link", "index": None, "target": tgt}
+
         # --- Mouse actions ---
         if re.search(r"\bdouble\s*click\b", clean):
-            return {"intent": "mouse_double_click", "button": "left", "x": None, "y": None}
+            raw_target = re.sub(
+                r"^(?:please\s+|now\s+)?(?:double\s*click)(?:\s+click)*\s*(?:on|at)?\s*(?:the|a)?\s*(?:button|icon|link|menu|file|folder)?\s*",
+                "",
+                clean,
+                flags=re.IGNORECASE
+            ).strip()
+            target = raw_target if raw_target and raw_target not in ("here", "there", "it", "this") else None
+            return {"intent": "mouse_double_click", "button": "left", "target": target, "x": None, "y": None}
 
         if re.search(r"\bright\s*click\b", clean):
-            return {"intent": "mouse_click", "button": "right", "x": None, "y": None}
+            raw_target = re.sub(
+                r"^(?:please\s+|now\s+)?(?:right\s*click)(?:\s+click)*\s*(?:on|at)?\s*(?:the|a)?\s*(?:button|icon|link|menu|file|folder)?\s*",
+                "",
+                clean,
+                flags=re.IGNORECASE
+            ).strip()
+            target = raw_target if raw_target and raw_target not in ("here", "there", "it", "this") else None
+            return {"intent": "mouse_click", "button": "right", "target": target, "x": None, "y": None}
 
         if re.search(r"\b(left\s*)?click\b", clean) and "double" not in clean and "right" not in clean:
-            return {"intent": "mouse_click", "button": "left", "x": None, "y": None}
+            raw_target = re.sub(
+                r"^(?:please\s+|now\s+)?(?:left\s*click|click)(?:\s+click)*\s*(?:on|at)?\s*(?:the|a)?\s*(?:button|icon|link|menu|file|folder)?\s*",
+                "",
+                clean,
+                flags=re.IGNORECASE
+            ).strip()
+            target = raw_target if raw_target and raw_target not in ("here", "there", "it", "this") else None
+            return {"intent": "mouse_click", "button": "left", "target": target, "x": None, "y": None}
 
         if re.search(r"\bscroll\s+(up|down)\b", clean):
             direction = "down" if "down" in clean else "up"
@@ -484,19 +711,32 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             if query:
                 return {"intent": "search_web", "query": query}
 
-        # --- Close application ---
+        # --- Close application / folder / window / file ---
+        is_bare_close = clean in ("close", "exit", "quit")
         close_match = re.search(r"\b(close|exit|quit)(?:\s+from)?\s+(.*)\b", clean)
-        if close_match and "tab" not in clean:
-            app = close_match.group(2).strip()
+        if (close_match or is_bare_close) and "tab" not in clean:
+            target = close_match.group(2).strip() if close_match else "it"
+            clean_target = re.sub(r"^(the|this|that|a)\s+", "", target.lower()).strip()
+            
+            # Check if target is a pronoun or generic reference that should use context cache
+            if clean_target in ("it", "this", "that", "app", "application", "file", "folder", "directory", "window", "everything", ""):
+                resolved = self.cache.resolve_close_target(target, active_window_title)
+                action = resolved.get("action")
+                resolved_target = resolved.get("target")
+
+                if action in ("keyboard_press", "close_folder") or resolved_target == "explorer":
+                    return {"intent": "keyboard_press", "keys": resolved.get("keys", ["alt", "f4"])}
+                elif action == "close_application" and resolved_target and resolved_target != "it":
+                    return {"intent": "close_application", "application": resolved_target}
+
             # If closing a folder, simply send Alt+F4 to gracefully close the active explorer window
-            if "folder" in app:
+            if "folder" in target:
                 return {"intent": "keyboard_press", "keys": ["alt", "f4"]}
-            return {"intent": "close_application", "application": app}
+            return {"intent": "close_application", "application": target}
 
         # --- Navigate back ---
         if re.search(r"\b(go\s+back|come\s+back|navigate\s+back)\b", clean):
-            is_explorer = active_window_title and ("File Explorer" in active_window_title or "Explorer" in active_window_title or active_window_title.lower().endswith(" - file explorer"))
-            if is_explorer:
+            if active_window_title:
                 return {"intent": "keyboard_press", "keys": ["alt", "left"]}
             return {"intent": "navigate_back"}
 
@@ -509,6 +749,23 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
         if open_match and "tab" not in clean and not any(w in clean for w in website_map.keys()):
             target = open_match.group(1).strip()
             
+            # Check for pronoun resolution via context cache
+            if target in ("it", "this", "that"):
+                resolved_open = self.cache.resolve_open_target(target)
+                if resolved_open:
+                    return resolved_open
+
+            # Catch "open [file] in [app]" pattern
+            in_match = re.search(r"(.*?)\s+in\s+(?:the\s+)?(.*)", target)
+            if in_match:
+                item = in_match.group(1).strip()
+                app = in_match.group(2).strip()
+                return {"intent": "open_file", "file_name": item, "application": app}
+
+            # Catch generic "open the file"
+            if target in ("the file", "this file", "that file", "a file"):
+                return {"intent": "open_file", "file_name": target}
+
             # Fast-path for common system folders
             if "folder" in target or target in ("documents", "downloads", "pictures", "desktop"):
                 folder_name = target.replace("folder", "").strip()
@@ -520,7 +777,8 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             known_apps = {
                 "chrome", "google chrome", "notepad", "calculator", "calc", 
                 "edge", "microsoft edge", "explorer", "file explorer", 
-                "settings", "cmd", "command prompt", "terminal", "powershell"
+                "settings", "cmd", "command prompt", "terminal", "powershell",
+                "vs code", "vscode", "visual studio code"
             }
             if target in known_apps:
                 return {"intent": "open_application", "application": target}
@@ -565,6 +823,9 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             context_str += f"Active Window: {active_window_title}\n"
         if current_dir:
             context_str += f"Current Directory: {current_dir}\n"
+        cache_summary = self.cache.get_context_summary() if hasattr(self, "cache") and self.cache else ""
+        if cache_summary:
+            context_str += f"Context Cache:\n{cache_summary}\n"
         if history:
             context_str += "Previous Conversation:\n"
             for item in history:
@@ -624,23 +885,60 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             return {"intent": "unknown", "requires_context": []}
 
     def rectify_code(self, original_code: str, instruction: str, active_window_title: str = "") -> str:
-        """Rectifies/modifies the original code or text according to the instruction using Ollama."""
+        """Rectifies/modifies code or drafts text/emails according to the instruction using Ollama."""
         if self.mode == "mock":
-            # Mock mode returns a hardcoded comment change for testing
+            if any(w in instruction.lower() for w in ("mail", "email", "draft", "draught", "letter", "hod")):
+                return "Subject: Formal Request to HOD\n\nRespected Sir/Madam,\n\nI am writing to formally request...\n\nThank you.\n\nSincerely,\nStudent"
             return f"# Rectified: {instruction}\n" + original_code
 
         active_lower = active_window_title.lower()
-        is_editor = (
+        is_terminal = any(x in active_lower for x in ("cmd.exe", "powershell", "terminal", "py  main.py", "python.exe"))
+        is_editor = not is_terminal and (
             any(x in active_lower for x in ("notepad", "visual studio code", "vs code", "code -"))
             or any(active_lower.endswith(ext) for ext in (".py", ".js", ".json", ".txt", ".html", ".css", ".cpp", ".c"))
         )
 
-        if is_editor or not active_window_title:
+        is_email_or_draft = any(w in instruction.lower() for w in (
+            "mail", "email", "gmail", "letter", "draft", "draught", "write", "compose", "message", "hod", "summary", "essay", "post"
+        ))
+
+        if is_email_or_draft:
+            system_prompt = (
+                "You are an expert executive communication and professional writing assistant.\n"
+                "Your task is to draft, write, or refine text according to the user's instruction.\n"
+                "If drafting an email or letter (e.g. to a Head of Department (HOD), manager, professor, or colleague):\n"
+                "- Write a formal, courteous, and complete email.\n"
+                "- Include an appropriate Subject line (e.g. Subject: ...).\n"
+                "- Include a professional salutation (e.g. Respected Sir/Madam, or Dear Professor/Dr. ...).\n"
+                "- Include clear, well-written body paragraphs addressing the request.\n"
+                "- Include a formal sign-off (e.g. Sincerely, / Warm regards, followed by [Your Name]).\n"
+                "CRITICAL INSTRUCTIONS:\n"
+                "1. Return ONLY the drafted email/text content.\n"
+                "2. Provide NO conversational introduction or explanations (do NOT say 'Here is your draft:').\n"
+                "3. Wrap the resulting draft in a single markdown code block (```).\n"
+            )
+            if original_code.strip():
+                prompt_text = (
+                    f"Context / Existing Text:\n{original_code}\n\n"
+                    f"Instruction: {instruction}\n\n"
+                    f"Draft:"
+                )
+            else:
+                prompt_text = (
+                    f"Instruction: {instruction}\n\n"
+                    f"Draft:"
+                )
+        elif is_editor:
             system_prompt = (
                 "You are an expert software developer.\n"
                 "Your task is to modify the provided source code according to the user's instruction.\n"
-                "Return ONLY the updated source code. Do not include any explanations, markdown code blocks, "
-                "or text outside the code. If no changes are needed, return the original code unchanged."
+                "CRITICAL INSTRUCTIONS:\n"
+                "1. You MUST return ONLY the final, complete, corrected version of the code.\n"
+                "2. DO NOT include the original code separately. DO NOT append the new code to the old code.\n"
+                "3. Your output will completely overwrite the existing file, so it must be the full, valid, standalone code.\n"
+                "4. You MUST wrap the final source code in a single markdown code block (```).\n"
+                "5. Provide NO explanations or conversational text outside of the code block.\n"
+                "If the user asks for a review, provide your feedback as inline comments inside the final code block."
             )
             prompt_text = (
                 f"Original Code:\n{original_code}\n\n"
@@ -651,11 +949,11 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
             system_prompt = (
                 "You are a helpful AI assistant.\n"
                 "Your task is to draft, modify, or rewrite text according to the user's instruction.\n"
-                "Return ONLY the resulting text. Do not include any explanations, markdown blocks, "
-                "or extra conversational text."
+                "You MUST wrap the resulting text in a single markdown code block (```).\n"
+                "Provide NO explanations or conversational text outside of the code block."
             )
             prompt_text = (
-                f"Original Text:\n{original_code}\n\n"
+                f"Existing Text:\n{original_code}\n\n"
                 f"Instruction: {instruction}\n\n"
                 f"Updated Text:"
             )
@@ -690,8 +988,12 @@ Output: {"requires_context": [], "intent": "unknown", "arguments": {}}
         response_text = response_text.strip()
         import re
         
-        # Extract content from the first markdown code block if present
-        match = re.search(r"```[a-zA-Z]*\n(.*?)```", response_text, re.DOTALL)
+        # Extract content from markdown code block if present
+        match = re.search(r"```[a-zA-Z0-9_\-\+]*\r?\n(.*?)```", response_text, re.DOTALL)
+        if match:
+            return match.group(1).strip()
+        
+        match = re.search(r"```[a-zA-Z0-9_\-\+]*\s*(.*?)```", response_text, re.DOTALL)
         if match:
             return match.group(1).strip()
             
